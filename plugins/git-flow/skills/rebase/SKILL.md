@@ -1,6 +1,6 @@
 ---
 name: rebase
-description: Rebase the current branch onto a target branch with safe conflict resolution. Use when the user says "rebase", "rebase on main", "update my branch", "pull in latest changes from main", "sync with main", or when resolving rebase conflicts. Handles stashing uncommitted changes, generated file conflicts, and cascading conflict recovery.
+description: Rebase the current branch onto a target branch with safe conflict resolution. Use when the user says "rebase", "rebase on main", "update my branch", "pull in latest changes from main", "sync with main", or when resolving rebase conflicts. Carries uncommitted changes with --autostash, clears skip-worktree files that would abort the rebase, and handles generated file conflicts and cascading conflict recovery.
 argument-hint: "[target] — branch to rebase onto; no args = origin/main, 'origin/branch' = remote, local name = local branch"
 ---
 
@@ -15,9 +15,8 @@ argument-hint: "[target] — branch to rebase onto; no args = origin/main, 'orig
 ## Steps
 
 1. **Check for uncommitted changes**
-   - Run `git status --porcelain`
-   - If there are changes, run `git stash push -m "rebase-temp-$(date +%s)"`
-   - Remember to pop the stash after rebase completes
+   - Run `git status --porcelain` only to report what's uncommitted. Don't stash by hand: step 4 passes `--autostash`.
+   - Never `git stash push` / `git stash pop` here. `refs/stash` is one stack shared by every worktree of the repo, so a bare `pop` can apply another session's changes in this tree.
 
 2. **Parse arguments and determine target**
    - No args → fetch origin, target is `origin/main`
@@ -26,13 +25,40 @@ argument-hint: "[target] — branch to rebase onto; no args = origin/main, 'orig
 
 3. **Fetch if needed**: `git fetch <remote>`
 
-4. **Start rebase**: `git rebase <target>`
+4. **Start the rebase, clearing skip-worktree files first**
+
+   Some setups overlay tracked files with a local copy and hide them with `git update-index --skip-worktree` (session hooks that rewrite `.claude/settings.json` do this). `git status` shows those files clean, but when the target changed one of them the rebase aborts with "Your local changes to the following files would be overwritten by checkout". List them with `git ls-files -v | grep '^S '`.
+
+   If there are any, save each local copy, clear the flag, take `HEAD`'s copy and rebase, all in ONE command. A hook can re-dirty the file between separate calls.
+
+   ```bash
+   SAVE=$(git rev-parse --git-path skip-worktree-saved)   # per-worktree, never the shared stash
+   F=$(git ls-files -v | sed -n 's/^S //p')
+   for f in $F; do mkdir -p "$SAVE/$(dirname "$f")" && cp "$f" "$SAVE/$f"; done
+   [ -z "$F" ] || { git update-index --no-skip-worktree $F && git checkout HEAD -- $F; }
+   git rebase --autostash <target>
+   ```
+
+   With none, this is just `git rebase --autostash <target>`. `--autostash` is a no-op on a clean tree.
 
 5. **Handle conflicts carefully** (see below)
 
 6. **Continue until rebase is complete**
 
-7. **Restore stashed changes** if step 1 stashed anything: `git stash pop`
+7. **Confirm the autostash came back.** Git prints `Applied autostash.` On `Applying autostash resulted in conflicts`, git has saved the snapshot in the shared stash. Resolve the conflicts in the working tree, using the `Created autostash: <sha>` from your own output. Never pop by position.
+
+8. **Put back any skip-worktree files from step 4.**
+   - **Something regenerates the file** (a session hook or setup script that wrote the overlay): rerun it. It rebuilds from the new `HEAD`. Copying the saved file back would undo whatever the target changed in it.
+   - **A hand edit:** merge it onto the new `HEAD`, then re-hide it:
+
+     ```bash
+     git show ORIG_HEAD:"$f" > "$SAVE/$f.base"        # the file before the rebase
+     git merge-file "$f" "$SAVE/$f.base" "$SAVE/$f"   # new HEAD + the local edit
+     git update-index --skip-worktree "$f"
+     ```
+
+     A non-zero exit from `git merge-file` is a conflict count; resolve the markers before re-hiding.
+   - Check with `git ls-files -v <files>`: each should show `S` again. Remove `$SAVE` once they do.
 
 ## Handling Conflicts
 
@@ -187,4 +213,5 @@ For each conflicting file:
 ## After Completion
 
 - Verify the rebase succeeded: `git log --oneline -5`
-- If you stashed changes, verify they were restored: `git stash list`
+- If the tree was dirty, check that the output said `Applied autostash.`
+- If step 4 cleared any skip-worktree files, check that step 8 put them back (`git ls-files -v | grep '^S '`).
